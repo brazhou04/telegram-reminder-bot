@@ -14,6 +14,8 @@ class Config:
     database_url: str
     default_timezone: str
     profile_memory_path: Path
+    gemini_api_key: str
+    gemini_model: str
 
 
 @lru_cache(maxsize=1)
@@ -25,5 +27,6 @@ def get_config() -> Config:
         database_url=os.getenv("DATABASE_URL", "sqlite:///data/bot.db"),
         default_timezone=os.getenv("DEFAULT_TIMEZONE", "America/Los_Angeles"),
         profile_memory_path=Path("data/profile_memory.md"),
+        gemini_api_key=os.getenv("GEMINI_API_KEY", ""),
+        gemini_model=os.getenv("GEMINI_MODEL", "gemini-3.5-flash"),
     )
-

@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
-from datetime import timezone
+from datetime import datetime, timezone
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from sqlalchemy import select
@@ -12,9 +12,10 @@ from telegram.error import NetworkError, RetryAfter, TimedOut
 from telegram.ext import CommandHandler, ContextTypes, MessageHandler, filters
 
 from app.config import get_config
-from app.db import SessionLocal
+from app.db import SessionLocal, get_recent_messages
+from app.llm import parse_plain_message_with_llm
 from app.memory import append_profile_memory, find_memory_bullets, read_profile_memory
-from app.models import Memory, Message, Reminder, User
+from app.models import Memory, Message, Reminder, User, utc_now
 from app.parser import format_reminder_time, parse_reminder
 
 logger = logging.getLogger(__name__)
@@ -206,7 +207,21 @@ async def unknown_command(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
 async def plain_message(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     with SessionLocal() as db:
         user = _record_inbound(update, db)
-        await _reply(update, db, user, "Saved to conversation history. Try /help for commands.")
+        if update.effective_message is None or update.effective_message.text is None:
+            return
+
+        active_memories = _active_memories(db, user.id)
+        recent_messages = [
+            {"role": message.role, "content": message.content}
+            for message in get_recent_messages(db, user.id, limit=12)
+        ]
+        result = parse_plain_message_with_llm(
+            update.effective_message.text,
+            user.timezone,
+            [memory.content for memory in active_memories],
+            recent_messages,
+        )
+        await _handle_llm_result(update, db, user, result, active_memories)
 
 
 async def handle_error(update: object, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -245,6 +260,150 @@ def _get_or_create_user(update: Update, db: Session) -> User:
         user.first_name = update.effective_user.first_name
 
     return user
+
+
+async def _handle_llm_result(
+    update: Update,
+    db: Session,
+    user: User,
+    result: dict,
+    active_memories: list[Memory],
+) -> None:
+    intent = result.get("intent")
+
+    if intent == "create_reminder":
+        await _create_llm_reminder(update, db, user, result)
+        return
+
+    if intent == "save_memory":
+        memory_text = _clean_optional_text(result.get("memory_to_save"))
+        if not memory_text:
+            await _reply(update, db, user, result.get("reply") or "What would you like me to remember?")
+            return
+
+        config = get_config()
+        append_profile_memory(memory_text, config.profile_memory_path)
+        db.add(Memory(user_id=user.id, content=memory_text, source="llm"))
+        db.commit()
+        await _reply(update, db, user, result.get("reply") or "Remembered.")
+        return
+
+    if intent == "list_memory":
+        if not active_memories:
+            await _reply(update, db, user, "I do not have any active memories yet.")
+            return
+
+        lines = ["I remember:"]
+        lines.extend(f"{index}. {memory.content}" for index, memory in enumerate(active_memories, start=1))
+        await _reply(update, db, user, "\n".join(lines))
+        return
+
+    if intent == "forget_memory":
+        await _forget_llm_memory(update, db, user, result, active_memories)
+        return
+
+    await _reply(update, db, user, result.get("reply") or "I am not sure how to help with that yet.")
+
+
+async def _create_llm_reminder(
+    update: Update,
+    db: Session,
+    user: User,
+    result: dict,
+) -> None:
+    reminder_text = _clean_optional_text(result.get("reminder_text"))
+    remind_at = _parse_llm_remind_at(result.get("remind_at"))
+    if not reminder_text or remind_at is None:
+        await _reply(
+            update,
+            db,
+            user,
+            result.get("reply") or "When should I remind you?",
+        )
+        return
+
+    remind_at_utc = _to_utc_naive(remind_at)
+    reminder = Reminder(
+        user_id=user.id,
+        chat_id=user.chat_id,
+        text=reminder_text,
+        remind_at=remind_at_utc,
+        status="pending",
+    )
+    db.add(reminder)
+    db.commit()
+    db.refresh(reminder)
+
+    local_dt = remind_at.astimezone(_safe_zoneinfo(user.timezone))
+    when = format_reminder_time(local_dt)
+    await _reply(update, db, user, f"Got it. I'll remind you {when}: {reminder_text}")
+
+
+async def _forget_llm_memory(
+    update: Update,
+    db: Session,
+    user: User,
+    result: dict,
+    active_memories: list[Memory],
+) -> None:
+    query = _clean_optional_text(result.get("memory_query"))
+    if not query:
+        await _reply(update, db, user, result.get("reply") or "What should I forget?")
+        return
+
+    matches = [
+        memory
+        for memory in active_memories
+        if query.casefold() in memory.content.casefold()
+    ]
+    if not matches:
+        await _reply(update, db, user, "I did not find any matching active memories.")
+        return
+
+    if len(matches) > 1:
+        lines = ["I found multiple matching memories. Which one should I forget?"]
+        lines.extend(f"{index}. {memory.content}" for index, memory in enumerate(matches, start=1))
+        await _reply(update, db, user, "\n".join(lines))
+        return
+
+    matches[0].deleted_at = utc_now()
+    db.commit()
+    await _reply(update, db, user, "Forgotten.")
+
+
+def _active_memories(db: Session, user_id: int) -> list[Memory]:
+    return list(
+        db.scalars(
+            select(Memory)
+            .where(Memory.user_id == user_id, Memory.deleted_at.is_(None))
+            .order_by(Memory.created_at.asc(), Memory.id.asc())
+        )
+    )
+
+
+def _clean_optional_text(value: object) -> str | None:
+    if not isinstance(value, str):
+        return None
+    cleaned = value.strip()
+    return cleaned or None
+
+
+def _parse_llm_remind_at(value: object) -> datetime | None:
+    if not isinstance(value, str):
+        return None
+
+    try:
+        parsed = datetime.fromisoformat(value.strip().replace("Z", "+00:00"))
+    except ValueError:
+        return None
+
+    if parsed.tzinfo is None or parsed.utcoffset() is None:
+        return None
+    return parsed
+
+
+def _to_utc_naive(value: datetime) -> datetime:
+    return value.astimezone(timezone.utc).replace(tzinfo=None)
 
 
 async def _reply(update: Update, db: Session, user: User, text: str) -> None:

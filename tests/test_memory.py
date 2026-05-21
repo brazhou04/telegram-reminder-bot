@@ -7,7 +7,7 @@ from app.memory import append_profile_memory, find_memory_bullets, read_profile_
 
 
 def test_adding_memory_to_profile_memory_markdown() -> None:
-    memory_path = Path("data/test_profile_memory.md")
+    memory_path = Path(".pytest-tmp/test_profile_memory.md")
     memory_path.unlink(missing_ok=True)
     now = datetime(2026, 5, 21, 12, 0, tzinfo=timezone.utc)
 

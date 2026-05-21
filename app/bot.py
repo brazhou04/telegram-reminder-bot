@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import asyncio
 import logging
 from datetime import timezone
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
@@ -7,6 +8,7 @@ from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 from telegram import Update
+from telegram.error import NetworkError, RetryAfter, TimedOut
 from telegram.ext import CommandHandler, ContextTypes, MessageHandler, filters
 
 from app.config import get_config
@@ -16,6 +18,10 @@ from app.models import Memory, Message, Reminder, User
 from app.parser import format_reminder_time, parse_reminder
 
 logger = logging.getLogger(__name__)
+
+TELEGRAM_REPLY_RETRIES = 3
+TELEGRAM_MESSAGE_LIMIT = 4096
+TELEGRAM_SAFE_MESSAGE_LIMIT = 3900
 
 
 HELP_TEXT = (
@@ -40,6 +46,7 @@ def register_handlers(application) -> None:
     application.add_handler(CommandHandler("forget", forget))
     application.add_handler(MessageHandler(filters.COMMAND, unknown_command))
     application.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, plain_message))
+    application.add_error_handler(handle_error)
 
 
 async def start(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -202,6 +209,10 @@ async def plain_message(update: Update, context: ContextTypes.DEFAULT_TYPE) -> N
         await _reply(update, db, user, "Saved to conversation history. Try /help for commands.")
 
 
+async def handle_error(update: object, context: ContextTypes.DEFAULT_TYPE) -> None:
+    logger.exception("Unhandled Telegram update error", exc_info=context.error)
+
+
 def _record_inbound(update: Update, db: Session) -> User:
     user = _get_or_create_user(update, db)
     if update.effective_message and update.effective_message.text:
@@ -241,9 +252,56 @@ async def _reply(update: Update, db: Session, user: User, text: str) -> None:
         logger.warning("Could not reply because update has no effective message.")
         return
 
-    await update.effective_message.reply_text(text)
+    for chunk in _telegram_message_chunks(text):
+        if not await _send_reply_with_retries(update, chunk):
+            return
+
     db.add(Message(user_id=user.id, role="assistant", content=text))
     db.commit()
+
+
+async def _send_reply_with_retries(update: Update, text: str) -> bool:
+    assert update.effective_message is not None
+
+    for attempt in range(1, TELEGRAM_REPLY_RETRIES + 1):
+        try:
+            await update.effective_message.reply_text(text)
+            return True
+        except RetryAfter as exc:
+            delay = float(exc.retry_after)
+            logger.warning("Telegram asked us to retry after %.1f seconds.", delay)
+        except (NetworkError, TimedOut) as exc:
+            delay = min(2 ** (attempt - 1), 5)
+            logger.warning(
+                "Telegram reply failed on attempt %s/%s: %s",
+                attempt,
+                TELEGRAM_REPLY_RETRIES,
+                exc,
+            )
+
+        if attempt < TELEGRAM_REPLY_RETRIES:
+            await asyncio.sleep(delay)
+
+    logger.error("Could not send Telegram reply after %s attempts.", TELEGRAM_REPLY_RETRIES)
+    return False
+
+
+def _telegram_message_chunks(text: str) -> list[str]:
+    if len(text) <= TELEGRAM_MESSAGE_LIMIT:
+        return [text]
+
+    chunks: list[str] = []
+    remaining = text
+    while len(remaining) > TELEGRAM_SAFE_MESSAGE_LIMIT:
+        split_at = remaining.rfind("\n", 0, TELEGRAM_SAFE_MESSAGE_LIMIT)
+        if split_at <= 0:
+            split_at = TELEGRAM_SAFE_MESSAGE_LIMIT
+        chunks.append(remaining[:split_at].strip())
+        remaining = remaining[split_at:].strip()
+
+    if remaining:
+        chunks.append(remaining)
+    return chunks
 
 
 def _safe_zoneinfo(timezone_name: str) -> ZoneInfo:
@@ -251,4 +309,3 @@ def _safe_zoneinfo(timezone_name: str) -> ZoneInfo:
         return ZoneInfo(timezone_name)
     except ZoneInfoNotFoundError:
         return ZoneInfo(get_config().default_timezone)
-

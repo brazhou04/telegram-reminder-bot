@@ -1,0 +1,6 @@
+python-telegram-bot[job-queue]>=22,<23
+SQLAlchemy>=2,<3
+dateparser>=1.2,<2
+python-dotenv>=1,<2
+pytest>=8,<9
+
